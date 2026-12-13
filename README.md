@@ -3,12 +3,30 @@
 </p>
 
 
-# Home Assistant Integration for the Panasonic MirAIe Air Conditioner
+# Panasonic MirAIe for Home Assistant
 
-*Integration for **[Panasonic MiraAI App enabled ACs](https://store.in.panasonic.com/air-conditioners/split-ac.html)***
+This fork of [rkzofficial/ha-miraie-ac](https://github.com/rkzofficial/ha-miraie-ac) supports air conditioners and WH-101 water heaters on the same MirAIe account. It routes each appliance's messages to its own handler. A malformed update or an unsupported appliance no longer stops the AC listener.
 
-## Tested on
-- **[Panasonic 1.5 Ton 3 Star Wi-Fi Inverter Smart Split AC](https://store.in.panasonic.com/air-conditioners/split-ac/cs-cu-su18zkywt.html)**
+## Water heater
+
+- The water heater entity shows power, water temperature and target temperature. It controls power and sets the target of the active timer. If neither timer is active, a single programmed timer can be selected automatically. Use the separate AM and PM controls if the choice is ambiguous.
+- Each timer has an enable switch, time picker, temperature input and status sensor. Editing a timer changes the stored schedule. Check its time and target before enabling it. This build accepts whole degrees from 30 to 75 °C, based on observed WH-101 settings.
+- The integration waits up to 15 seconds for the heater to report a matching timer. A timeout means the result is unknown. Check the appliance before retrying. Timer writes are experimental and have been tested with simulated replies.
+- Temperature, heating, mode, faults, connectivity, signal strength, last report and last command update over MQTT. Energy sensors report daily, weekly and monthly totals. Per-session energy is unavailable.
+- The integration preserves the mode reported by each timer. It does not change the appliance's heating mode.
+
+## Upgrading
+
+This fork uses the same `miraie` integration domain. Back up the old component and use only one installation source. Installing an upstream update over the fork replaces its changes. Existing AC IDs and energy sensors are retained. The old water heater climate and display entities may remain unavailable in the registry. Point automations at the new water heater entity. No appliance commands run on startup.
+
+## Testing
+
+Run the offline tests using Python 3.14 in a virtual environment.
+
+```sh
+python -m pip install homeassistant==2026.10.4 miraie-ac==1.1.2 'aiomqtt>=2.0.1'
+python -m unittest discover -s tests -v
+```
 
 ## Installation
 
@@ -18,7 +36,7 @@
 2. Go to "HACS" (Home Assistant Community Store).
 3. Click the three dots in the upper right corner and select "Custom repositories".
 5. Under "Add custom repository", enter:
-    - **URL:** `https://github.com/rkzofficial/ha-miraie-ac`
+    - **URL:** `https://github.com/navjottomer/ha-miraie-ac`
     - **Category:** Integration
 6. Click "Add".
 7. Go back to the "Home Assistant Community Store" search in HACS.

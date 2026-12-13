@@ -1,12 +1,6 @@
 """The MirAIe climate platform."""
 
 from __future__ import annotations
-from typing import Any
-from miraie_ac import (
-    Device as MirAIeDevice,
-    MirAIeHub,
-    DisplayMode,
-)
 
 from homeassistant.components.switch import (
     SwitchEntity,
@@ -15,21 +9,27 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
+from miraie_ac import Device as MirAIeDevice
+from miraie_ac import DisplayMode
 
 from .const import (
     DOMAIN,
 )
-
+from .hub import ApplianceHub
 from .logger import LOGGER
+from .timers import ENABLED, SLOTS, TimerEntity, set_timer
+
 
 async def async_setup_entry(
     hass: HomeAssistant, entry: ConfigEntry, async_add_entities: AddEntitiesCallback
 ) -> None:
-
     """Set up the MirAIe Climate Hub."""
-    hub: MirAIeHub = hass.data[DOMAIN][entry.entry_id]
+    hub: ApplianceHub = hass.data[DOMAIN][entry.entry_id]
 
-    entities = list(map(MirAIeDisplaySwitch, hub.home.devices))
+    entities = list(map(MirAIeDisplaySwitch, hub.air_conditioners))
+    entities.extend(
+        TimerSwitch(heater, slot, "enabled") for heater in hub.heaters for slot in SLOTS
+    )
 
     async_add_entities(entities)
 
@@ -46,7 +46,7 @@ class MirAIeDisplaySwitch(SwitchEntity):
     def name(self) -> str:
         """Return the display name of this switch."""
         return f"{self.device.friendly_name} Display"
-    
+
     @property
     def translation_key(self) -> str:
         """Return the translation key."""
@@ -89,16 +89,30 @@ class MirAIeDisplaySwitch(SwitchEntity):
 
     async def async_added_to_hass(self) -> None:
         """Run when this Entity has been added to HA."""
-        
+
         LOGGER.debug("Successfully added display switch to HA")
-        
+
         # Sensors should also register callbacks to HA when their state changes
         self.device.register_callback(self.async_write_ha_state)
 
     async def async_will_remove_from_hass(self) -> None:
         """Entity being removed from hass."""
-        
+
         LOGGER.debug("Successfully removed display switch from HA")
-        
+
         # The opposite of async_added_to_hass. Remove any registered call backs here.
         self.device.remove_callback(self.async_write_ha_state)
+
+
+class TimerSwitch(TimerEntity, SwitchEntity):
+    """Enable a timer without changing its time or target."""
+
+    @property
+    def is_on(self):
+        return self.timer.get("state") in ENABLED
+
+    async def async_turn_on(self, **kwargs):
+        await set_timer(self.heater, self.slot, enabled=True)
+
+    async def async_turn_off(self, **kwargs):
+        await set_timer(self.heater, self.slot, enabled=False)

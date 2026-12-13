@@ -1,26 +1,39 @@
 from abc import ABC, abstractmethod
-from datetime import datetime, timezone, timedelta
+from datetime import UTC, datetime, timedelta
 
 import aiohttp
-from miraie_ac import Device as MirAIeDevice, MirAIeHub, ConsumptionPeriodType
-
-from homeassistant.components.sensor import SensorDeviceClass, SensorEntity, SensorStateClass
+from homeassistant.components.sensor import (
+    SensorDeviceClass,
+    SensorEntity,
+    SensorEntityDescription,
+    SensorStateClass,
+)
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.const import UnitOfEnergy
+from homeassistant.const import (
+    SIGNAL_STRENGTH_DECIBELS_MILLIWATT,
+    EntityCategory,
+    UnitOfEnergy,
+    UnitOfTemperature,
+)
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.event import async_track_time_interval
+from miraie_ac import ConsumptionPeriodType, MirAIeHub
+from miraie_ac import Device as MirAIeDevice
 
 from .const import DOMAIN
+from .heater import HeaterEntity
+from .hub import ApplianceHub
 from .logger import LOGGER
 from .utils import get_last_sunday
 
-
 CUTOFF_HOUR = 12
 
+
 class MirAIeEnergySensor(SensorEntity, ABC):
-    """Sensor for AC Power Consumption."""
+    """Sensor for appliance energy consumption."""
+
     @property
     @abstractmethod
     def period_type(self) -> ConsumptionPeriodType:
@@ -44,9 +57,12 @@ class MirAIeEnergySensor(SensorEntity, ABC):
         """Update the sensor state with the latest energy consumption data."""
         now = datetime.now().astimezone()
         cutoff_time = now.replace(hour=CUTOFF_HOUR, minute=0, second=0, microsecond=0)
-        if not self.hub.http or self.hub.http.closed:
-            self.hub.http = aiohttp.ClientSession()
-        consumption = await self.get_energy_consumption()
+        try:
+            consumption = await self.get_energy_consumption()
+        except (aiohttp.ClientError, TimeoutError) as err:
+            # Keep the last value and let other periods update after a gateway timeout.
+            LOGGER.debug("Skipping energy update (%s)", type(err).__name__)
+            return
 
         """Consumption figures are updated on the server some time between 7-10 am the next day.
         This skips setting the state to unavailable if the value is None and it's not yet
@@ -58,13 +74,6 @@ class MirAIeEnergySensor(SensorEntity, ABC):
 
         await self._set_last_reset_time()
         self._attr_native_value = consumption
-
-    async def async_will_remove_from_hass(self):
-        """Entity being removed from hass."""
-        LOGGER.debug(f"Removing energy consumption entity ({self._attr_name}) from HA")
-        if self.hub.http and not self.hub.http.closed:
-            await self.hub.http.close()
-        return await super().async_will_remove_from_hass()
 
     @abstractmethod
     async def get_energy_consumption(self) -> float | None:
@@ -90,6 +99,7 @@ class MirAIeEnergySensor(SensorEntity, ABC):
             sw_version=self.device.details.firmware_version,
         )
 
+
 class MirAIeDailyEnergySensor(MirAIeEnergySensor):
     @property
     def period_type(self) -> ConsumptionPeriodType:
@@ -97,18 +107,26 @@ class MirAIeDailyEnergySensor(MirAIeEnergySensor):
 
     async def get_energy_consumption(self) -> float | None:
         """Fetch the latest daily energy consumption data."""
-        yesterday = datetime.today().date() - timedelta(days=1)
+        yesterday = datetime.now().astimezone().date() - timedelta(days=1)
         date_string = yesterday.strftime("%d%m%Y")
-        LOGGER.debug(f"Fetching {self.period_type.value} energy consumption for device: {self._attr_name}, period: {date_string}")
-        consumption = await self.hub.get_energy_consumption(self.device, self.period_type, from_date=date_string)
+        LOGGER.debug(
+            f"Fetching {self.period_type.value} energy consumption for device: {self._attr_name}, period: {date_string}"
+        )
+        consumption = await self.hub.get_energy_consumption(
+            self.device, self.period_type, from_date=date_string
+        )
         return consumption.get(date_string)
 
     async def _set_last_reset_time(self):
         """Set the last reset time for the daily energy sensor entity."""
-        now = datetime.now(timezone.utc).astimezone()
+        now = datetime.now(UTC).astimezone()
         start_of_today = now.replace(hour=0, minute=0, second=0, microsecond=0)
-        if not getattr(self, "_attr_last_reset", None) or self._attr_last_reset < start_of_today:
+        if (
+            not getattr(self, "_attr_last_reset", None)
+            or self._attr_last_reset < start_of_today
+        ):
             self._attr_last_reset = now
+
 
 class MirAIeWeeklyEnergySensor(MirAIeEnergySensor):
     @property
@@ -118,16 +136,26 @@ class MirAIeWeeklyEnergySensor(MirAIeEnergySensor):
     async def get_energy_consumption(self) -> float | None:
         """Fetch the latest weekly energy consumption data."""
         date_string = get_last_sunday().strftime("%d%m%Y")
-        LOGGER.debug(f"Fetching {self.period_type.value} energy consumption for device: {self._attr_name}, period: {date_string}")
-        consumption = await self.hub.get_energy_consumption(self.device, self.period_type, from_date=date_string)
+        LOGGER.debug(
+            f"Fetching {self.period_type.value} energy consumption for device: {self._attr_name}, period: {date_string}"
+        )
+        consumption = await self.hub.get_energy_consumption(
+            self.device, self.period_type, from_date=date_string
+        )
         return consumption.get(date_string)
 
     async def _set_last_reset_time(self):
         """Set the last reset time for the weekly energy sensor entity."""
-        now = datetime.now(timezone.utc).astimezone()
-        start_of_week = (now - timedelta(days=now.weekday() + 1)).replace(hour=0, minute=0, second=0, microsecond=0)
-        if not getattr(self, "_attr_last_reset", None) or self._attr_last_reset < start_of_week:
+        now = datetime.now(UTC).astimezone()
+        start_of_week = (now - timedelta(days=now.weekday() + 1)).replace(
+            hour=0, minute=0, second=0, microsecond=0
+        )
+        if (
+            not getattr(self, "_attr_last_reset", None)
+            or self._attr_last_reset < start_of_week
+        ):
             self._attr_last_reset = now
+
 
 class MirAIeMonthlyEnergySensor(MirAIeEnergySensor):
     @property
@@ -136,23 +164,36 @@ class MirAIeMonthlyEnergySensor(MirAIeEnergySensor):
 
     async def get_energy_consumption(self) -> float | None:
         """Fetch the latest monthly energy consumption data."""
-        yesterday = datetime.today().date() - timedelta(days=1)
+        yesterday = datetime.now().astimezone().date() - timedelta(days=1)
         date_string = yesterday.strftime("%m%Y")
-        LOGGER.debug(f"Fetching {self.period_type.value} energy consumption for device: {self._attr_name}, period: {date_string}")
-        consumption = await self.hub.get_energy_consumption(self.device, self.period_type, from_date=date_string)
+        LOGGER.debug(
+            f"Fetching {self.period_type.value} energy consumption for device: {self._attr_name}, period: {date_string}"
+        )
+        consumption = await self.hub.get_energy_consumption(
+            self.device, self.period_type, from_date=date_string
+        )
         return consumption.get(date_string)
 
     async def _set_last_reset_time(self):
         """Set the last reset time for the monthly energy sensor entity."""
-        now = datetime.now(timezone.utc).astimezone()
+        now = datetime.now(UTC).astimezone()
         start_of_month = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
-        if not getattr(self, "_attr_last_reset", None) or self._attr_last_reset < start_of_month:
+        if (
+            not getattr(self, "_attr_last_reset", None)
+            or self._attr_last_reset < start_of_month
+        ):
             self._attr_last_reset = now
 
 
-async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_entities: AddEntitiesCallback):
+async def async_setup_entry(
+    hass: HomeAssistant, entry: ConfigEntry, async_add_entities: AddEntitiesCallback
+):
     """Set up MirAIe energy sensors from a config entry."""
-    hub: MirAIeHub = hass.data[DOMAIN][entry.entry_id]
+    hub: ApplianceHub = hass.data[DOMAIN][entry.entry_id]
+    if hub.heaters:
+        async_add_entities(
+            entity for heater in hub.heaters for entity in heater_sensors(heater)
+        )
     sensors = []
     for device in hub.home.devices:
         sensors += [
@@ -167,4 +208,79 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_e
             await sensor.async_update()
             sensor.async_write_ha_state()  # Ensure HA is notified of new data
 
-    async_track_time_interval(hass, update_sensors, timedelta(minutes=30))
+    entry.async_on_unload(
+        async_track_time_interval(hass, update_sensors, timedelta(minutes=30))
+    )
+
+
+HEATER_SENSORS = (
+    SensorEntityDescription(
+        key="current",
+        name="Water temperature",
+        device_class=SensorDeviceClass.TEMPERATURE,
+        native_unit_of_measurement=UnitOfTemperature.CELSIUS,
+        state_class=SensorStateClass.MEASUREMENT,
+    ),
+    SensorEntityDescription(
+        key="target",
+        name="Target temperature",
+        device_class=SensorDeviceClass.TEMPERATURE,
+        native_unit_of_measurement=UnitOfTemperature.CELSIUS,
+    ),
+    SensorEntityDescription(key="mode", name="Mode"),
+    SensorEntityDescription(key="heating_state", name="Heating state"),
+    SensorEntityDescription(
+        key="signal",
+        name="Signal strength",
+        device_class=SensorDeviceClass.SIGNAL_STRENGTH,
+        native_unit_of_measurement=SIGNAL_STRENGTH_DECIBELS_MILLIWATT,
+        state_class=SensorStateClass.MEASUREMENT,
+        entity_category=EntityCategory.DIAGNOSTIC,
+    ),
+    SensorEntityDescription(
+        key="last_report",
+        name="Last report",
+        device_class=SensorDeviceClass.TIMESTAMP,
+        entity_category=EntityCategory.DIAGNOSTIC,
+    ),
+    SensorEntityDescription(
+        key="last_command",
+        name="Last command",
+        entity_category=EntityCategory.DIAGNOSTIC,
+    ),
+)
+
+
+def heater_sensors(heater):
+    for description in HEATER_SENSORS:
+        yield HeaterSensor(heater, description)
+    for slot in sorted({1, 2} | heater.timers.keys()):
+        yield TimerSensor(heater, slot)
+
+
+class HeaterSensor(HeaterEntity, SensorEntity):
+    def __init__(self, heater, description):
+        super().__init__(heater, description.key)
+        self.entity_description = description
+
+    @property
+    def native_value(self):
+        return getattr(self.heater, self.entity_description.key)
+
+
+class TimerSensor(HeaterEntity, SensorEntity):
+    """Report each programmed timer without overwriting on-device schedules."""
+
+    def __init__(self, heater, slot):
+        super().__init__(heater, f"timer_{slot}")
+        self.slot = slot
+        self._attr_name = {1: "AM timer", 2: "PM timer"}.get(slot, f"Timer {slot}")
+
+    @property
+    def native_value(self):
+        return self.heater.timers.get(self.slot, {}).get("state")
+
+    @property
+    def extra_state_attributes(self):
+        timer = self.heater.timers.get(self.slot, {})
+        return {k: v for k, v in timer.items() if k != "state"}

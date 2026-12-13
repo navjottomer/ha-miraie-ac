@@ -4,7 +4,6 @@ from __future__ import annotations
 from typing import Any
 from miraie_ac import (
     Device as MirAIeDevice,
-    MirAIeHub,
     HVACMode as MHVACMode,
     FanMode,
     SwingMode,
@@ -58,6 +57,7 @@ from .const import (
     PRESET_CONVERTI_C0,
 )
 
+from .hub import ApplianceHub
 from .logger import LOGGER
 
 async def async_setup_entry(
@@ -65,9 +65,9 @@ async def async_setup_entry(
 ) -> None:
 
     """Set up the MirAIe Climate Hub."""
-    hub: MirAIeHub = hass.data[DOMAIN][entry.entry_id]
+    hub: ApplianceHub = hass.data[DOMAIN][entry.entry_id]
 
-    entities = list(map(MirAIeClimate, hub.home.devices))
+    entities = list(map(MirAIeClimate, hub.air_conditioners))
 
     async_add_entities(entities)
 
