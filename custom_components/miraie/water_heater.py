@@ -15,7 +15,7 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from .const import DOMAIN
 from .heater import HeaterEntity
 from .hub import ApplianceHub
-from .timers import MAX_TEMP, MIN_TEMP, selected_timer, set_timer
+from .timers import MAX_TEMP, MIN_TEMP, set_temperature
 
 
 async def async_setup_entry(
@@ -27,7 +27,7 @@ async def async_setup_entry(
 
 
 class MirAIeWaterHeater(HeaterEntity, WaterHeaterEntity):
-    """Route target changes to an unambiguous active timer."""
+    """Control the current target independently of the AM and PM schedules."""
 
     _attr_name = None
     _attr_temperature_unit = UnitOfTemperature.CELSIUS
@@ -65,6 +65,4 @@ class MirAIeWaterHeater(HeaterEntity, WaterHeaterEntity):
         await self.heater.device.turn_off()
 
     async def async_set_temperature(self, **kwargs: Any) -> None:
-        await set_timer(
-            self.heater, selected_timer(self.heater), target=kwargs["temperature"]
-        )
+        await set_temperature(self.heater, kwargs["temperature"])

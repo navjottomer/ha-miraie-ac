@@ -22,6 +22,7 @@ from custom_components.miraie import (
     binary_sensor,
     climate,
     number,
+    select,
     sensor,
     switch,
     timers,
@@ -138,6 +139,7 @@ class TestMixedHome(IsolatedAsyncioTestCase):
             (climate, ["air"]),
             (switch, ["air", "tank_timer_1_enabled", "tank_timer_2_enabled"]),
             (water_heater, ["tank"]),
+            (select, ["tank_control_mode", "tank_heating_mode"]),
         ):
             entities = []
             await platform.async_setup_entry(self.hass, self.entry, entities.extend)
@@ -253,7 +255,7 @@ class TestMixedHome(IsolatedAsyncioTestCase):
         self.assertEqual(schedules[1], WH["whtm"][1])
         self.assertEqual(schedules[0]["whmd"], "qheat")
         self.assertEqual(schedules[0]["tstate"], "programmed")
-        await self.heater.async_set_temperature(temperature=43.0)
+        await target.async_set_native_value(43.0)
         self.assertEqual(target.native_value, 43)
         # Changing the schedule does not fake a new current target.
         self.assertEqual(self.heater.target_temperature, 45)
@@ -264,15 +266,13 @@ class TestMixedHome(IsolatedAsyncioTestCase):
         self.assertFalse(pm.is_on)
         await pm.async_turn_on()
         self.assertTrue(pm.is_on)
-        with self.assertRaises(ServiceValidationError):
-            await self.heater.async_set_temperature(temperature=42)
         self.broker.on_message(
             message(
                 "tank/status",
                 {"whtm": [schedules[0], dict(schedules[1], tstate="heating")]},
             )
         )
-        self.assertEqual(timers.selected_timer(self.heater.heater), 2)
+        self.assertTrue(pm.is_on)
         await pm.async_turn_off()
         self.assertFalse(pm.is_on)
         self.assertEqual(schedules, WH["whtm"])
@@ -327,3 +327,233 @@ class TestMixedHome(IsolatedAsyncioTestCase):
         tank.update({"whtm": [dict(WH["whtm"][0], whtmp=38)]})
         self.assertEqual(tank.timers[1]["target_celsius"], 38)
         self.assertEqual(tank.timers[2], before)
+
+    async def test_direct_temperature_independent_of_both_schedules(self):
+        tank = self.heater.heater
+        self.broker.client = AsyncMock()
+
+        async def publish(topic, raw):
+            self.assertEqual(topic, "tank/control")
+            payload = json.loads(raw)
+            self.assertEqual(set(payload), {"ki", "cnt", "sid", "whtmp"})
+            self.broker.on_message(message("tank/status", {"whtmp": payload["whtmp"]}))
+
+        self.broker.client.publish.side_effect = publish
+        for requested in (42, 43, 44):
+            tank.update({"whtm": [dict(t, tstate="off") for t in WH["whtm"]]})
+            before = tank.timers.copy()
+            await self.heater.async_set_temperature(temperature=float(requested))
+            self.assertEqual(self.heater.target_temperature, requested)
+            self.assertEqual(tank.timers, before)
+            self.assertFalse(tank.device._callbacks)
+        await self.heater.async_set_temperature(temperature=44)
+        self.assertEqual(self.broker.client.publish.await_count, 3)
+        self.assertEqual(self.heater.state, "off")
+
+    async def test_wrong_reports_cannot_confirm_direct_temperature(self):
+        self.broker.client = AsyncMock()
+        tank = self.heater.heater
+
+        tank.update({"whtm": [dict(WH["whtm"][0], tstate="off")]})
+
+        async def unrelated(*args):
+            tank.update({"watmp": 42, "whtm": [dict(WH["whtm"][0], whtmp=42)]})
+
+        self.broker.client.publish.side_effect = unrelated
+        with (
+            patch.object(timers.asyncio, "timeout", return_value=asyncio.timeout(0.02)),
+            self.assertRaisesRegex(HomeAssistantError, "confirm the temperature"),
+        ):
+            await self.heater.async_set_temperature(temperature=42)
+        self.assertEqual(tank.target, 45)
+        self.assertFalse(tank.device._callbacks)
+        self.broker.client.publish.assert_awaited_once()
+
+    async def test_offline_and_fault_block_direct_writes(self):
+        self.broker.client = AsyncMock()
+        for report in ({"whflt": ["F1"]}, {"whflt": [], "onlineStatus": False}):
+            self.heater.heater.update(report)
+            with self.assertRaises(HomeAssistantError):
+                await self.heater.async_set_temperature(temperature=39)
+        self.broker.client.publish.assert_not_awaited()
+
+    async def test_cleared_timer_can_be_rebuilt_safely(self):
+        tank = self.heater.heater
+        tank.drafts.clear()
+        empty = dict(WH["whtm"][0], hh=0, mm=0, whtmp=0, tstate="off")
+        tank.update({"whtm": [empty]})
+        clock = TimerTime(tank, 1, "time")
+        target = number.TimerTarget(tank, 1, "target")
+        am = switch.TimerSwitch(tank, 1, "enabled")
+        self.assertIsNone(clock.native_value)
+        self.assertIsNone(target.native_value)
+        schedules = self.use_confirming_broker()
+        await target.async_set_native_value(45)
+        self.assertTrue(target.extra_state_attributes["saved_locally"])
+        with self.assertRaises(ServiceValidationError):
+            await am.async_turn_on()
+        await clock.async_set_value(time(9, 35))
+        tank.update({"whtm": [empty]})
+        self.assertEqual(clock.native_value, time(9, 35))
+        self.assertEqual(target.native_value, 45)
+        self.assertFalse(am.is_on)
+        self.broker.client.publish.assert_not_awaited()
+        await am.async_turn_on()
+        self.assertEqual(schedules[0], dict(WH["whtm"][0], hh=9, mm=35))
+        self.assertTrue(am.is_on)
+        self.assertFalse(target.extra_state_attributes["saved_locally"])
+
+    async def test_disable_accepts_zero_reply_preserving_last_schedule(self):
+        tank = self.heater.heater
+        self.broker.client = AsyncMock()
+
+        async def zero(topic, raw):
+            self.assertEqual(json.loads(raw)["whtm"][0]["tstate"], "off")
+            tank.update(
+                {"whtm": [dict(WH["whtm"][0], tstate="off", whtmp=0, hh=0, mm=0)]}
+            )
+
+        self.broker.client.publish.side_effect = zero
+        await timers.set_timer(tank, 1, enabled=False)
+        self.assertEqual(tank.timers[1]["target_celsius"], 0)
+        self.assertEqual(timers.timer_settings(tank, 1)["target_celsius"], 45)
+        self.assertEqual(timers.timer_settings(tank, 1)["time"], "08:15")
+        await timers.set_timer(tank, 1, target=40)
+        self.assertEqual(timers.timer_settings(tank, 1)["target_celsius"], 40)
+        self.broker.client.publish.assert_awaited_once()
+
+    async def test_disabled_pm_edit_does_not_send_or_touch_am(self):
+        tank = self.heater.heater
+        self.broker.client = AsyncMock()
+        before = tank.timers.copy()
+        await timers.set_timer(tank, 2, target=41)
+        await timers.set_timer(tank, 2, at=time(20, 5))
+        self.assertEqual(tank.timers, before)
+        self.assertEqual(
+            timers.timer_settings(tank, 2),
+            dict(before[2], time="20:05", target_celsius=41),
+        )
+        self.broker.client.publish.assert_not_awaited()
+
+    async def test_manual_disables_active_timer_preserves_draft_and_restores_only_am(
+        self,
+    ):
+        tank = self.heater.heater
+        am = dict(WH["whtm"][0], tstate="ready", hh=9, mm=35)
+        pm = dict(WH["whtm"][1], whtmp=75)
+        tank.update({"ps": "on", "whtm": [am, pm]})
+        control = select.ControlMode(tank, "control_mode")
+        mode = select.HeatingMode(tank, "heating_mode")
+        self.assertEqual(control.current_option, "Scheduled AM")
+        self.assertEqual(mode.current_option, "Quick Heat")
+        self.broker.client = AsyncMock()
+        commands = []
+
+        async def publish(topic, raw):
+            self.assertEqual(topic, "tank/control")
+            fields = json.loads(raw)
+            for key in ("ki", "cnt", "sid"):
+                fields.pop(key)
+            commands.append(fields)
+            if "whtm" in fields and fields["whtm"][0]["tstate"] == "off":
+                tank.update({"whtm": [dict(am, tstate="off", hh=0, mm=0, whtmp=0)]})
+            else:
+                tank.update(fields)
+
+        self.broker.client.publish.side_effect = publish
+        await control.async_select_option("Manual")
+        self.assertEqual(control.current_option, "Manual")
+        self.assertEqual(timers.timer_settings(tank, 1)["time"], "09:35")
+        await self.heater.async_set_temperature(temperature=49)
+        for option in ("Eco", "Regular", "Quick Heat"):
+            await mode.async_select_option(option)
+            self.assertEqual(mode.current_option, option)
+        await mode.async_select_option("Quick Heat")
+        await control.async_select_option("Scheduled AM")
+        self.assertEqual(control.current_option, "Scheduled AM")
+        self.assertEqual(
+            commands,
+            [
+                {"whtm": [dict(am, tstate="off")]},
+                {"whtmp": 49},
+                {"whmd": "eco"},
+                {"whmd": "regular"},
+                {"whmd": "qheat"},
+                {"whtm": [dict(am, tstate="programmed")]},
+            ],
+        )
+        self.assertEqual(tank.timers[2]["state"], "off")
+        self.assertEqual(tank.timers[2]["target_celsius"], 75)
+
+    async def test_schedule_selection_changes_only_requested_slots(self):
+        tank = self.heater.heater
+        control = select.ControlMode(tank, "control_mode")
+        schedules = self.use_confirming_broker()
+        for label, flags in [
+            ("Scheduled AM + PM", [True, True]),
+            ("Manual", [False, False]),
+            ("Scheduled PM", [False, True]),
+            ("Scheduled AM", [True, False]),
+        ]:
+            await asyncio.wait_for(control.async_select_option(label), 1)
+            self.assertEqual([t["tstate"] == "programmed" for t in schedules], flags)
+            self.assertEqual(control.current_option, label)
+        self.assertEqual(schedules, WH["whtm"])
+        await control.async_select_option("Scheduled AM")
+        self.assertEqual(self.broker.client.publish.await_count, 6)
+
+    async def test_active_timer_prompts_manual_without_device_write(self):
+        self.broker.client = AsyncMock()
+        tank = self.heater.heater
+        for status in ("heating", "ready", "programmed"):
+            tank.update({"whtm": [dict(WH["whtm"][0], tstate=status)]})
+            with self.assertRaisesRegex(ServiceValidationError, "Select Manual"):
+                await self.heater.async_set_temperature(temperature=49)
+            with self.assertRaisesRegex(ServiceValidationError, "Select Manual"):
+                await timers.set_heating_mode(tank, "Eco")
+        self.broker.client.publish.assert_not_awaited()
+
+    async def test_invalid_or_missing_schedule_never_switches_off_working_slot(self):
+        self.broker.client = AsyncMock()
+        tank = self.heater.heater
+        tank.update({"whtm": [dict(WH["whtm"][1], hh=0, whtmp=0)]})
+        with self.assertRaises(ServiceValidationError):
+            await timers.set_schedule(tank, (2,))
+        del tank.timers[2]
+        self.assertIsNone(select.ControlMode(tank, "control_mode").current_option)
+        with self.assertRaises(HomeAssistantError):
+            await timers.set_schedule(tank, ())
+        with self.assertRaises(HomeAssistantError):
+            await timers.set_heating_mode(tank, "Regular")
+        with self.assertRaises(ServiceValidationError):
+            await timers.set_heating_mode(tank, "Power")
+        self.broker.client.publish.assert_not_awaited()
+
+    async def test_manual_timeout_stops_before_other_commands(self):
+        self.broker.client = AsyncMock()
+        tank = self.heater.heater
+        with (
+            patch.object(timers.asyncio, "timeout", return_value=asyncio.timeout(0.02)),
+            self.assertRaisesRegex(HomeAssistantError, "confirm the timer"),
+        ):
+            await timers.set_schedule(tank, (2,))
+        self.assertEqual(timers.enabled_slots(tank), (1,))
+        self.broker.client.publish.assert_awaited_once()
+        self.assertFalse(tank.device._callbacks)
+
+    async def test_mode_requires_confirmation(self):
+        tank = self.heater.heater
+        tank.update({"whtm": [dict(WH["whtm"][0], tstate="off")]})
+        self.broker.client = AsyncMock()
+
+        async def ack(topic, raw):
+            tank.update({"lcmd": "whmd", "whmd": "qheat"})
+
+        self.broker.client.publish.side_effect = ack
+        with (
+            patch.object(timers.asyncio, "timeout", return_value=asyncio.timeout(0.02)),
+            self.assertRaisesRegex(HomeAssistantError, "confirm the heating mode"),
+        ):
+            await timers.set_heating_mode(tank, "Eco")
+        self.assertEqual(tank.mode, "qheat")
+        self.assertFalse(tank.device._callbacks)

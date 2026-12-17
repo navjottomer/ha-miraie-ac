@@ -9,11 +9,14 @@ This fork of [rkzofficial/ha-miraie-ac](https://github.com/rkzofficial/ha-miraie
 
 ## Water heater
 
-- The water heater entity shows power, water temperature and target temperature. It controls power and sets the target of the active timer. If neither timer is active, a single programmed timer can be selected automatically. Use the separate AM and PM controls if the choice is ambiguous.
-- Each timer has an enable switch, time picker, temperature input and status sensor. Editing a timer changes the stored schedule. Check its time and target before enabling it. This build accepts whole degrees from 30 to 75 °C, based on observed WH-101 settings.
-- The integration waits up to 15 seconds for the heater to report a matching timer. A timeout means the result is unknown. Check the appliance before retrying. Timer writes are experimental and have been tested with simulated replies.
+- Choose **Manual** in **Control mode** to disable the enabled timers and keep their settings in Home Assistant. The main temperature control sends a direct setpoint (`whtmp`) in whole degrees from 30 to 75 °C. **Heating mode** selects Eco, Regular or Quick Heat for manual operation. Neither control sends a power command or changes the saved schedule.
+- Choose **Scheduled AM**, **Scheduled PM** or **Scheduled AM + PM** to enable exactly those timers. Check their settings first. The required slots are validated before a switch begins, and each change waits for a device report. If a switch stops partway through, check both timers before retrying. Switching to Manual leaves the timers off until you explicitly enable them.
+- The selectors reflect reported device state. If a timer is enabled, choose Manual before changing the live temperature or heating mode. To change the scheduled temperature instead, edit the corresponding timer target.
+- Each AM and PM timer has a switch, time picker, temperature input and status sensor. While a timer is off, edits are saved locally in Home Assistant. A cleared slot needs both a time and a target before it can be enabled. Review both before switching it on.
+- The controls show saved settings with `saved_locally: true` when a disabled timer has a local copy. The status sensor shows the actual device report, which can be midnight and zero after disabling a timer. Enabling the timer sends the saved schedule. Edits to an enabled timer go to the device immediately.
+- Device writes wait up to 15 seconds for a matching report. A timeout means the result is unknown. Check the appliance before retrying. There is no automatic fallback to changing a schedule.
 - Temperature, heating, mode, faults, connectivity, signal strength, last report and last command update over MQTT. Energy sensors report daily, weekly and monthly totals. Per-session energy is unavailable.
-- The integration preserves the mode reported by each timer. It does not change the appliance's heating mode.
+- The integration preserves each timer's reported heating mode separately from the manual setting.
 
 ## Upgrading
 

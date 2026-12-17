@@ -1,6 +1,7 @@
 """State shared by the MirAIe water heater and its push sensors."""
 
 import asyncio
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from math import isfinite
@@ -10,6 +11,8 @@ from homeassistant.helpers.entity import Entity
 from miraie_ac import Device
 
 from .const import DOMAIN
+
+ENABLED = ("programmed", "heating", "ready")
 
 
 def _temperature(value: object) -> float:
@@ -54,10 +57,19 @@ class HeaterState:
     heating_state: str | None = None
     faults: list | None = None
     timers: dict[int, dict] = field(default_factory=dict)
+    drafts: dict[str, dict] = field(default_factory=dict)
+    on_draft_change: Callable[[], None] | None = None
     signal: int | None = None
     last_report: datetime | None = None
     last_command: str | None = None
     off_time: int | None = None
+
+    def save_draft(self, slot: int, settings: dict) -> None:
+        if self.drafts.get(str(slot)) == settings:
+            return
+        self.drafts[str(slot)] = settings
+        if self.on_draft_change:
+            self.on_draft_change()
 
     def update(self, data: dict) -> None:
         if not isinstance(data, dict) or data.get("ty", "WH") != "WH":
@@ -77,7 +89,13 @@ class HeaterState:
         if isinstance(data.get("whflt"), list):
             self.faults = data["whflt"]
         if isinstance(data.get("whtm"), list):
-            self.timers.update(_timers(data["whtm"]))
+            for slot, reported in _timers(data["whtm"]).items():
+                self.timers[slot] = reported
+                if slot in (1, 2) and reported["state"] in ENABLED:
+                    # Preserve the last active schedule even if disabling clears it.
+                    self.save_draft(
+                        slot, {k: v for k, v in reported.items() if k != "state"}
+                    )
         if type(data.get("rssi")) is int:
             self.signal = data["rssi"]
         if type(data.get("offtime")) is int:

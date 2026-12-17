@@ -18,7 +18,9 @@ async def async_setup_entry(hass, entry, async_add_entities):
 class TimerTime(TimerEntity, TimeEntity):
     @property
     def native_value(self):
-        return time.fromisoformat(self.timer["time"]) if self.timer else None
+        return (
+            time.fromisoformat(self.timer["time"]) if self.timer.get("time") else None
+        )
 
     async def async_set_value(self, value: time) -> None:
         await set_timer(self.heater, self.slot, at=value)
